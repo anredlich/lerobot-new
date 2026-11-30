@@ -269,10 +269,177 @@ def _run_listener(shutdown_event, flags):
     return listener
 # <<< keyboard controls
 
+# >>> EMA action smoothing for jerky VLA policies (GR00T N1.7). Wraps the robot's
+# send_action so each commanded action is low-pass filtered:
+#     smoothed = a*action + (1-a)*prev_smoothed
+# Alpha from env ROLLOUT_EMA_ALPHA (1.0 = off/default, ~0.15-0.3 typical). Runs
+# BEFORE the robot's max_relative_target clamp (we smooth, then call the original,
+# which clamps). Handles dict{name:val} or tensor/ndarray actions. Opt-in: a no-op
+# unless the env var is set, so it never changes behavior for ACT etc. -anr
+def _install_ema_smoothing(ctx):
+    import os
+    from collections import deque
+    try:
+        alpha = float(os.environ.get("ROLLOUT_EMA_ALPHA", "1.0"))
+    except ValueError:
+        alpha = 1.0
+    if alpha >= 1.0:
+        logger.info("EMA smoothing OFF (ROLLOUT_EMA_ALPHA=%s).", os.environ.get("ROLLOUT_EMA_ALPHA"))
+        return
+    if not (0.0 < alpha < 1.0):
+        logger.warning("ROLLOUT_EMA_ALPHA=%s not in (0,1); disabling.", alpha)
+        return
+
+    # Walk ctx.hardware / runtime / data (NOT policy/processors — huge module graphs)
+    # for the first object exposing a callable send_action.
+    def _find():
+        starts = [(getattr(ctx, n, None), f"ctx.{n}", 0) for n in ("hardware", "runtime", "data")]
+        seen, q = set(), deque([(o, p, d) for (o, p, d) in starts if o is not None])
+        while q:
+            obj, path, depth = q.popleft()
+            if id(obj) in seen:
+                continue
+            seen.add(id(obj))
+            if callable(getattr(obj, "send_action", None)):
+                return obj, path
+            if depth >= 4:
+                continue
+            dd = getattr(obj, "__dict__", None)
+            if not isinstance(dd, dict):
+                continue
+            for name, child in dd.items():
+                if name.startswith("_") or child is None or isinstance(child, (str, int, float, bool, bytes)):
+                    continue
+                if isinstance(child, dict):
+                    for v in child.values():
+                        if v is not None and not isinstance(v, (str, int, float, bool, bytes)):
+                            q.append((v, f"{path}.{name}[*]", depth + 1))
+                elif isinstance(child, (list, tuple)):
+                    for v in child:
+                        if v is not None and not isinstance(v, (str, int, float, bool, bytes)):
+                            q.append((v, f"{path}.{name}[*]", depth + 1))
+                else:
+                    q.append((child, f"{path}.{name}", depth + 1))
+        return None, None
+
+    robot, where = _find()
+    if robot is None:
+        logger.warning("EMA: no send_action under ctx.hardware/runtime/data; upload context.py.")
+        return
+
+    orig_send = robot.send_action
+    state = {"last": None, "n": 0}
+
+    def _ema(action):
+        last = state["last"]
+        state["n"] += 1
+        if isinstance(action, dict):
+            new, new_last, maxd, sample = {}, {}, 0.0, None
+            for k, v in action.items():
+                try:
+                    fv = float(v)
+                except (TypeError, ValueError):
+                    new[k] = v
+                    continue
+                pv = last.get(k) if isinstance(last, dict) else None
+                sv = fv if pv is None else alpha * fv + (1.0 - alpha) * pv
+                if abs(sv - fv) >= maxd:
+                    maxd, sample = abs(sv - fv), (k, fv, sv)
+                new[k] = sv
+                new_last[k] = sv
+            state["last"] = new_last
+            if state["n"] % 15 == 1:
+                logger.info("EMA n=%d max|raw-smoothed|=%.4f  e.g. %s %.4f->%.4f",
+                            state["n"], maxd, sample[0] if sample else "-",
+                            sample[1] if sample else 0.0, sample[2] if sample else 0.0)
+            return orig_send(new)
+        import numpy as _np
+        is_t = hasattr(action, "detach")
+        a = action.detach().to("cpu").numpy() if is_t else _np.asarray(action, dtype=_np.float32)
+        sm = a.copy() if last is None else (alpha * a + (1.0 - alpha) * last)
+        state["last"] = sm.copy()
+        if state["n"] % 15 == 1:
+            logger.info("EMA n=%d max|raw-smoothed|=%.4f", state["n"], float(_np.abs(sm - a).max()))
+        if is_t:
+            import torch as _torch
+            return orig_send(_torch.from_numpy(sm).to(dtype=action.dtype, device=action.device))
+        return orig_send(sm.astype(a.dtype))
+
+    robot.send_action = _ema
+    logger.info("EMA action smoothing ON (alpha=%.3f) — wrapped %s.send_action", alpha, where)
+# <<< EMA action smoothing
+
+def _probe_policy(ctx):
+    from collections import deque
+    seen, q = set(), deque([(getattr(ctx, n, None), 0) for n in ("policy", "runtime", "hardware", "data")])
+    while q:
+        obj, d = q.popleft()
+        if obj is None or id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        cfg = getattr(obj, "config", None)
+        if callable(getattr(obj, "select_action", None)) and cfg is not None and getattr(cfg, "chunk_size", None) is not None:
+            logger.info(
+                "PROBE policy=%s type=%s chunk_size=%s n_action_steps=%s temporal_ensemble_coeff=%s _action_queue_steps=%s",
+                type(obj).__name__, getattr(cfg, "type", "?"),
+                getattr(cfg, "chunk_size", "?"), getattr(cfg, "n_action_steps", "?"),
+                getattr(cfg, "temporal_ensemble_coeff", None), getattr(obj, "_action_queue_steps", "n/a"),
+            )
+            return
+        if d < 4 and isinstance(getattr(obj, "__dict__", None), dict):
+            for nm, ch in vars(obj).items():
+                if not nm.startswith("_") and ch is not None and not isinstance(ch, (str, int, float, bool, bytes)):
+                    q.append((ch, d + 1))
+    logger.warning("PROBE: policy not found on ctx")
+
+def _install_inference_probe(ctx):
+    import time as _t
+    from collections import deque
+    pol, seen, q = None, set(), deque([(getattr(ctx, n, None), 0) for n in ("policy", "runtime", "hardware", "data")])
+    while q:
+        obj, d = q.popleft()
+        if obj is None or id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        if callable(getattr(obj, "predict_action_chunk", None)):
+            pol = obj; break
+        if d < 4 and isinstance(getattr(obj, "__dict__", None), dict):
+            for nm, ch in vars(obj).items():
+                if not nm.startswith("_") and ch is not None and not isinstance(ch, (str, int, float, bool, bytes)):
+                    q.append((ch, d + 1))
+    if pol is None:
+        logger.warning("INFERPROBE: predict_action_chunk not found"); return
+    orig, st = pol.predict_action_chunk, {"n": 0, "t": _t.perf_counter()}
+    # def _w(*a, **k):
+    #     import time as _t2
+    #     now = _t2.perf_counter(); st["n"] += 1
+    #     logger.info("INFERPROBE heavy inference #%d  (+%.2fs since last)", st["n"], now - st["t"]); st["t"] = now
+    #     return orig(*a, **k)
+    def _w(*a, **k):
+        import time as _t2
+        t0 = _t2.perf_counter()
+        gap = t0 - st["t"]
+        result = orig(*a, **k)          # the real GR00T forward
+        dur = _t2.perf_counter() - t0
+        st["n"] += 1
+        logger.info("INFERPROBE #%d  dur=%.3fs  (+%.2fs since last)", st["n"], dur, gap)
+        st["t"] = t0
+        return result    
+    pol.predict_action_chunk = _w
+
 @parser.wrap()
 def rollout(cfg: RolloutConfig):
     """Main entry point for policy deployment."""
     init_logging()
+
+    import logging as _lg
+    class _NoSlowLoop(_lg.Filter):
+        def filter(self, record):
+            return "Control loop is running slower" not in record.getMessage()
+    _f = _NoSlowLoop()
+    for _h in _lg.getLogger().handlers:
+        _h.addFilter(_f)
+    _lg.getLogger("lerobot.utils.cycle_timer").addFilter(_f)
 
     if cfg.display_data:
         logger.info(
@@ -294,6 +461,10 @@ def rollout(cfg: RolloutConfig):
 
     logger.info("Building rollout context...")
     ctx = build_rollout_context(cfg, shutdown_event)
+
+    _install_ema_smoothing(ctx)  # EMA low-pass on commanded actions; env ROLLOUT_EMA_ALPHA
+    _probe_policy(ctx)         # <-- add this diagnostics only: temp
+    _install_inference_probe(ctx) #diagnostics
 
     strategy = create_strategy(cfg.strategy)
     logger.info("Rollout strategy: %s", cfg.strategy.type)
@@ -344,6 +515,27 @@ def rollout(cfg: RolloutConfig):
 
 def main():
     """CLI entry point for ``lerobot-rollout``."""
+
+    import os
+    import sys
+    # Pull our custom --ema_alpha out of argv before draccus parses RolloutConfig
+    # (draccus rejects unknown keys). We stash it in the env var that
+    # _install_ema_smoothing already reads, so nothing else changes. -anr
+    _argv, i = [], 0
+    while i < len(sys.argv):
+        a = sys.argv[i]
+        if a in ("--ema_alpha", "--ema-alpha") and i + 1 < len(sys.argv):
+            os.environ["ROLLOUT_EMA_ALPHA"] = sys.argv[i + 1]
+            i += 2
+            continue
+        if a.startswith("--ema_alpha=") or a.startswith("--ema-alpha="):
+            os.environ["ROLLOUT_EMA_ALPHA"] = a.split("=", 1)[1]
+            i += 1
+            continue
+        _argv.append(a)
+        i += 1
+    sys.argv = _argv
+
     register_third_party_plugins()
     rollout()
 
