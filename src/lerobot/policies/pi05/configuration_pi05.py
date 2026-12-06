@@ -86,6 +86,14 @@ class PI05Config(PreTrainedConfig):
     # Add empty images. Used to add empty cameras when no image features are present.
     empty_cameras: int = 0
 
+    # Explicit camera -> VLM-slot order. Each entry is a dataset camera name
+    # (the part after "observation.images.", e.g. "cam_high") or a full feature
+    # key. Visual features are reordered to this sequence, so VLM slot 0/1/2
+    # match the pretrained convention (overhead/base first) regardless of the
+    # dataset's info.json ordering. It is baked into the saved config, so rollout
+    # inherits the same order and matches training. None = keep dataset order.
+    image_feature_order: list[str] | None = None
+
     tokenizer_max_length: int = 200  # see openpi `__post_init__`
     text_tokenizer_name: str = "google/paligemma-3b-pt-224"
 
@@ -179,6 +187,35 @@ class PI05Config(PreTrainedConfig):
                 shape=(self.max_action_dim,),  # Padded to max_action_dim
             )
             self.output_features[ACTION] = action_feature
+
+        # Reorder visual features into the configured camera -> slot order.
+        # Only the relative order of VISUAL keys sets the VLM slots, so this
+        # fixes which physical camera lands in slot 0/1/2 without touching the
+        # dataset. Runs at train and rollout (both build the model), and is
+        # idempotent once the checkpoint already stores the reordered features.
+        if self.image_feature_order:
+            prefix = f"{OBS_IMAGES}."
+            desired = [k if k.startswith(prefix) else prefix + k for k in self.image_feature_order]
+            if len(desired) != len(set(desired)):
+                raise ValueError(
+                    f"image_feature_order has duplicate cameras: {self.image_feature_order}"
+                )
+            current_visual = [
+                k for k, ft in self.input_features.items() if ft.type is FeatureType.VISUAL
+            ]
+            unknown = [k for k in desired if k not in current_visual]
+            if unknown:
+                raise ValueError(
+                    f"image_feature_order references cameras not present: {unknown}. "
+                    f"Available visual features: {current_visual}"
+                )
+            # Named cameras first, in the requested order; everything else
+            # (empty_camera_* padding, state, action) keeps its existing order.
+            reordered = {k: self.input_features[k] for k in desired}
+            for k, ft in self.input_features.items():
+                if k not in reordered:
+                    reordered[k] = ft
+            self.input_features = reordered
 
     def get_optimizer_preset(self) -> AdamWConfig:
         return AdamWConfig(

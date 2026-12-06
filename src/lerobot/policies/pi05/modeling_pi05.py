@@ -1374,6 +1374,9 @@ class PI05Policy(PreTrainedPolicy):
         device = next(self.parameters()).device
 
         present_img_keys = [key for key in self.config.image_features if key in batch]
+        if not getattr(self, "_logged_slot_order", False):
+            print(f"ROLLOUT slot order: {present_img_keys}")
+            self._logged_slot_order = True        
         missing_img_keys = [key for key in self.config.image_features if key not in batch]
 
         if len(present_img_keys) == 0:
