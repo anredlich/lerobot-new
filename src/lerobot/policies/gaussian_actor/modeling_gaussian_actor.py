@@ -21,7 +21,7 @@ from dataclasses import asdict
 import torch
 import torch.nn as nn
 from torch import Tensor
-from torch.distributions import MultivariateNormal, TanhTransform, Transform, TransformedDistribution
+from torch.distributions import AffineTransform, MultivariateNormal, TanhTransform, Transform, TransformedDistribution
 
 from lerobot.configs import PolicyFeature
 from lerobot.utils.constants import ACTION, OBS_ENV_STATE, OBS_STATE
@@ -428,6 +428,7 @@ class Policy(nn.Module):
         init_final: float | None = None,
         use_tanh_squash: bool = False,
         encoder_is_shared: bool = False,
+        action_scale: float | None = None,
     ):
         super().__init__()
         self.encoder: GaussianActorObservationEncoder = encoder
@@ -438,6 +439,7 @@ class Policy(nn.Module):
         self.fixed_std = fixed_std
         self.use_tanh_squash = use_tanh_squash
         self.encoder_is_shared = encoder_is_shared
+        self.action_scale = action_scale
 
         # Find the last Linear layer's output dimension
         for layer in reversed(network.net):
@@ -483,7 +485,12 @@ class Policy(nn.Module):
             std = self.fixed_std.expand_as(means)
 
         # Build transformed distribution
-        dist = TanhMultivariateNormalDiag(loc=means, scale_diag=std)
+        if self.action_scale is not None:
+            dist = TanhMultivariateNormalDiag(
+                loc=means, scale_diag=std, low=-self.action_scale, high=self.action_scale
+            )
+        else:
+            dist = TanhMultivariateNormalDiag(loc=means, scale_diag=std)
 
         # Sample actions (reparameterized)
         actions = dist.rsample()
@@ -659,11 +666,10 @@ class TanhMultivariateNormalDiag(TransformedDistribution):
         transforms = [TanhTransform(cache_size=1)]
 
         if low is not None and high is not None:
-            low = torch.as_tensor(low)
-
-            high = torch.as_tensor(high)
-
-            transforms.insert(0, RescaleFromTanh(low, high))
+            low = torch.as_tensor(low, dtype=loc.dtype, device=loc.device)
+            high = torch.as_tensor(high, dtype=loc.dtype, device=loc.device)
+            # Map tanh output (-1, 1) -> (low, high), applied AFTER the tanh squash.
+            transforms.append(AffineTransform(loc=(high + low) / 2, scale=(high - low) / 2))
 
         super().__init__(base_dist, transforms)
 

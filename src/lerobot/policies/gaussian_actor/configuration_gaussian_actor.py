@@ -79,6 +79,7 @@ class PolicyConfig:
     std_min: float = 1e-5
     std_max: float = 10.0
     init_final: float = 0.05
+    action_scale: float | None = None  # if set, rescale actor output from (-1,1) to (-action_scale, action_scale)
 
 
 @PreTrainedConfig.register_subclass("gaussian_actor")
