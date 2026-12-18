@@ -62,6 +62,9 @@ class SACAlgorithmConfig(RLAlgorithmConfig):
     num_critics: int = 2
     # Number of subsampled critics for training
     num_subsample_critics: int | None = None
+    # Ensemble aggregation for TD target and actor loss: "min" (clipped double-Q,
+    # default) or "mean" (dsrl_pi0 / clipped-double-Q off).
+    critic_reduction: str = "min"
     # Configuration for the critic network architecture
     critic_network_kwargs: CriticNetworkConfig = field(default_factory=CriticNetworkConfig)
     # Configuration for the discrete critic network

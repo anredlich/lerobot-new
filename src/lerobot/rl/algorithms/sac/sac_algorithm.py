@@ -268,6 +268,15 @@ class SACAlgorithm(RLAlgorithm):
         self._optimization_step += 1
         return stats
 
+    def _reduce_critics(self, q_values: Tensor) -> Tensor:
+        """Aggregate ensemble Q-values (num_critics, batch) -> (batch,).
+
+        "min" = clipped double-Q (default); "mean" = dsrl_pi0 / clipped-double-Q off.
+        """
+        if self.config.critic_reduction == "mean":
+            return q_values.mean(dim=0)
+        return q_values.min(dim=0)[0]
+    
     def _compute_loss_critic(self, batch: dict[str, Any]) -> Tensor:
         # Extract common components from batch
         observations = batch["state"]
@@ -300,7 +309,8 @@ class SACAlgorithm(RLAlgorithm):
                 q_targets = q_targets[indices]
 
             # critics subsample size
-            min_q, _ = q_targets.min(dim=0)  # Get values from min operation
+            #min_q, _ = q_targets.min(dim=0)  # Get values from min operation
+            min_q = self._reduce_critics(q_targets)
             if self.config.use_backup_entropy:
                 min_q = min_q - (self.temperature * next_log_probs)
 
@@ -402,7 +412,8 @@ class SACAlgorithm(RLAlgorithm):
             use_target=False,
             observation_features=observation_features,
         )
-        min_q_preds = q_preds.min(dim=0)[0]
+        #min_q_preds = q_preds.min(dim=0)[0]
+        min_q_preds = self._reduce_critics(q_preds)
 
         actor_loss = ((self.temperature * log_probs) - min_q_preds).mean()
         return actor_loss
