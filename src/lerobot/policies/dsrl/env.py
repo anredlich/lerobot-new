@@ -17,7 +17,7 @@
 One ``env.step(noise)`` decodes the noise through pi0.5 and runs the chunk on the
 robot, so the actor's per-step loop maps to chunk-level (one select_action -> one
 step -> one transition). Reward/termination are driven by a DSRLRewardConfig, and
-episode control (start/success/fail/stop) by an injected keyboard controller.
+episode control (start/label/stop) by an injected keyboard controller.
 """
 
 from __future__ import annotations
@@ -39,6 +39,8 @@ from .noise_decode import decode_chunk, latent_dim_for
 from .observation import build_sac_observation, resolve_sac_features
 
 logger = logging.getLogger(__name__)
+
+_LABEL_EVENTS = ("success", "fail", "right", "left")
 
 
 class DSRLEnv(gym.Env):
@@ -108,7 +110,7 @@ class DSRLEnv(gym.Env):
             self.noise_dim, self.scheme, self.n_action_steps, self.spec.state_dim, self.dry_run, self.reward_cfg,
         )
 
-    # --- obs / decode / execute (unchanged) ---------------------------
+    # --- obs / decode / execute ---------------------------------------
     def _current_frame(self) -> dict:
         obs_raw = self.robot.get_observation()
         obs_processed = self.robot_observation_processor(obs_raw)
@@ -121,6 +123,14 @@ class DSRLEnv(gym.Env):
     def _sac_obs(self, frame: dict) -> dict:
         batched = build_sac_observation(frame, self.spec)
         return {k: v.squeeze(0) for k, v in batched.items()}
+
+    def _label_or_stop_pressed(self) -> bool:
+        c = self.controller
+        if c is None:
+            return False
+        if c.stop_event.is_set():
+            return True
+        return any(getattr(c, p + "_event").is_set() for p in _LABEL_EVENTS)
 
     def _return_to_initial(self, duration_s: float = 3.0) -> None:
         if self.dry_run or not self.initial_position:
@@ -138,8 +148,7 @@ class DSRLEnv(gym.Env):
             logger.info("[dry_run] chunk %s row0 %s", tuple(chunk_norm.shape), [round(x, 4) for x in row0.tolist()])
             return
         for t in range(chunk_norm.shape[1]):
-            c = self.controller
-            if c is not None and (c.stop_event.is_set() or c.success_event.is_set() or c.fail_event.is_set()):
+            if self._label_or_stop_pressed():   # halt mid-chunk on any label or ESC
                 return
             a = self.postprocessor(chunk_norm[:, t, :]).squeeze(0).cpu()
             action_dict = {k: a[i].item() for i, k in enumerate(self.ordered_action_keys)}
@@ -151,12 +160,12 @@ class DSRLEnv(gym.Env):
     # --- episode outcome ----------------------------------------------
     def _episode_outcome(self) -> str:
         c = self.controller
-        if c is not None and c.success_event.is_set():
-            c.success_event.clear()
-            return "success"
-        if c is not None and c.fail_event.is_set():
-            c.fail_event.clear()
-            return "fail"
+        if c is not None:
+            for prefix, kind in self.reward_cfg.key_kinds.items():
+                ev = getattr(c, prefix + "_event", None)
+                if ev is not None and ev.is_set():
+                    ev.clear()
+                    return kind
         if self.step_count >= self.max_steps:
             return "timeout"
         return "ongoing"
@@ -168,11 +177,11 @@ class DSRLEnv(gym.Env):
         self.preprocessor.reset()
         self.postprocessor.reset()
         if self.controller is not None:
-            self.controller.success_event.clear()
-            self.controller.fail_event.clear()
+            for prefix in _LABEL_EVENTS:
+                getattr(self.controller, prefix + "_event").clear()
         self._return_to_initial()
         if self.wait_for_start and not self.dry_run:
-            print("\n>>> press SPACE for next episode   (UP=success  DOWN=fail  ESC=stop) <<<", flush=True)
+            print("\n>>> press SPACE for next episode   (UP=a  RIGHT=b  LEFT=d  DOWN=c  ESC=stop) <<<", flush=True)
             self.controller.start_event.clear()
             while not self.controller.start_event.is_set():
                 if self.controller.stop_event.is_set():
@@ -198,7 +207,7 @@ class DSRLEnv(gym.Env):
 
         kind = self._episode_outcome()
         reward, terminated, truncated = self.reward_cfg.outcome(kind)
-        info = {"outcome": kind, "is_success": kind == "success", "step": self.step_count}
+        info = {"outcome": kind, "is_success": self.reward_cfg.is_success(kind), "step": self.step_count}
         return self._sac_obs(self._current_frame()), reward, terminated, truncated, info
 
     def close(self):

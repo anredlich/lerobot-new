@@ -2,7 +2,7 @@
 to dsrl_pi0 / Wagenmaker et al. 2025), and holds the env/decode settings."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from lerobot.configs import PolicyFeature
 from lerobot.configs.types import FeatureType
@@ -74,57 +74,102 @@ def make_dsrl_sac_config(
         critic_network_kwargs=CriticNetworkConfig(hidden_dims=DSRL_HIDDEN_DIMS, activate_final=True),
     )
 
+
+Outcome = tuple[float, bool, bool]  # (reward, terminated, truncated)
+
+
 @dataclass
 class DSRLRewardConfig:
-    """Fully-configurable reward + termination for DSRL episodes.
+    """Fully-configurable, table-driven reward + termination for DSRL episodes.
 
-    Each outcome maps to (reward, terminated, truncated). Defaults implement the
-    'minimum-time + hard-fail' scheme for long-success / short-failure tasks:
-    -1 per step, 0 on success (terminated), and a doomed-state penalty on a
-    human-marked failure (terminated) so a quick failure can't look cheaper than
-    a long success. ``discount`` is used only to size the doomed penalty and
-    should match the SAC discount. Presets reproduce the paper's two schemes.
+    `outcomes`     : human-labeled kind -> (reward, terminated, truncated).
+    `key_kinds`    : controller key (event prefix success/fail/right/left) -> a kind in `outcomes`.
+                     Changing this remaps the keyboard layout and its meaning.
+    `step_reward`  : reward for an 'ongoing' (non-terminal) chunk.
+    `timeout`      : (reward, term, trunc) when an episode hits max_steps with no human label.
+    `success_kinds`: kinds that count as task success (for the info flag only).
     """
 
-    step_reward: float = -1.0
-    success_reward: float = 0.0
-    fail_reward: float | None = None  # None -> step_reward/(1-discount) if terminal, else step_reward
-    discount: float = 0.95            # only used to resolve a terminal fail_reward
-    success_terminates: bool = True
-    fail_terminates: bool = True      # terminal + doomed penalty (recommended for long-success tasks)
-    timeout_terminates: bool = False  # timeout truncates (bootstrap) by default
+    outcomes: dict[str, Outcome] = field(
+        default_factory=lambda: {"success": (1.0, True, False), "fail": (0.0, False, True)}
+    )
+    key_kinds: dict[str, str] = field(
+        default_factory=lambda: {"success": "success", "fail": "fail"}
+    )
+    step_reward: float = 0.0
+    timeout: Outcome = (0.0, False, True)
+    success_kinds: tuple[str, ...] = ("success",)
 
-    def resolved_fail_reward(self) -> float:
-        if self.fail_reward is not None:
-            return self.fail_reward
-        if self.fail_terminates:
-            return self.step_reward / (1.0 - self.discount)  # value of paying step_reward forever
-        return self.step_reward  # soft fail: a normal step that just truncates
-
-    def outcome(self, kind: str) -> tuple[float, bool, bool]:
+    def outcome(self, kind: str) -> Outcome:
         if kind == "ongoing":
             return self.step_reward, False, False
-        if kind == "success":
-            return self.success_reward, self.success_terminates, not self.success_terminates
-        if kind == "fail":
-            return self.resolved_fail_reward(), self.fail_terminates, not self.fail_terminates
         if kind == "timeout":
-            return self.step_reward, self.timeout_terminates, not self.timeout_terminates
+            return self.timeout
+        if kind in self.outcomes:
+            return self.outcomes[kind]
         raise ValueError(f"unknown outcome {kind!r}")
+
+    def is_success(self, kind: str) -> bool:
+        return kind in self.success_kinds
 
     # --- presets -------------------------------------------------------
     @classmethod
     def hard_fail(cls, discount: float = 0.95) -> "DSRLRewardConfig":
-        """Default: -1/step, success 0 (term), fail = doomed penalty (term)."""
-        return cls(discount=discount, fail_terminates=True)
+        """-1/step, success 0 (term), fail = doomed penalty -1/(1-g) (term). discount must match SAC."""
+        doomed = -1.0 / (1.0 - discount)
+        return cls(
+            outcomes={"success": (0.0, True, False), "fail": (doomed, True, False)},
+            key_kinds={"success": "success", "fail": "fail"},
+            step_reward=-1.0,
+            timeout=(-1.0, False, True),
+            success_kinds=("success",),
+        )
 
     @classmethod
     def pi0_minimum_time(cls, discount: float = 0.95) -> "DSRLRewardConfig":
-        """Paper pi0 scheme: -1/step, 0 success; fail/timeout truncate (bootstrap)."""
-        return cls(discount=discount, fail_terminates=False, timeout_terminates=False)
+        """-1/step, 0 success (term); fail/timeout truncate (bootstrap)."""
+        return cls(
+            outcomes={"success": (0.0, True, False), "fail": (-1.0, False, True)},
+            key_kinds={"success": "success", "fail": "fail"},
+            step_reward=-1.0,
+            timeout=(-1.0, False, True),
+            success_kinds=("success",),
+        )
 
     @classmethod
     def widowx_zero_one(cls, discount: float = 0.95) -> "DSRLRewardConfig":
-        """Paper WidowX scheme: 0/step, +1 success; fail/timeout truncate at 0."""
-        return cls(step_reward=0.0, success_reward=1.0, fail_reward=0.0,
-                   discount=discount, fail_terminates=False, timeout_terminates=False)
+        """0/step, +1 success (term); fail/timeout truncate at 0."""
+        return cls(
+            outcomes={"success": (1.0, True, False), "fail": (0.0, False, True)},
+            key_kinds={"success": "success", "fail": "fail"},
+            step_reward=0.0,
+            timeout=(0.0, False, True),
+            success_kinds=("success",),
+        )
+
+    @classmethod
+    def graded(cls, discount: float = 0.95,
+               rewards: tuple[float, float, float, float] = (1.0, 0.7, 0.3, 0.0)) -> "DSRLRewardConfig":
+        """Four graded human labels, all terminal; timeout truncates.
+
+        rewards = (a, b, d, c) along the action-quality continuum c < d < b < a:
+          a  UP     perfect grab (fingers through handle, strong hold)
+          b  RIGHT  weak success (lines up, lifts, loose hold)
+          d  LEFT   near-miss fail (lines up, no slide-through -> no lift)
+          c  DOWN   complete fail (no line-up)
+        a and b count as success (mug lifted). All four are terminal so the critic
+        learns Q(pre-outcome, noise) = the graded value directly (no bootstrap).
+        """
+        a, b, d, c = rewards
+        return cls(
+            outcomes={
+                "a": (a, True, False),
+                "b": (b, True, False),
+                "d": (d, True, False),
+                "c": (c, True, False),
+            },
+            key_kinds={"success": "a", "right": "b", "left": "d", "fail": "c"},
+            step_reward=0.0,
+            timeout=(0.0, False, True),
+            success_kinds=("a", "b"),
+        )
