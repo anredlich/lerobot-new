@@ -172,7 +172,7 @@ class DSRLEnv(gym.Env):
             self.controller.fail_event.clear()
         self._return_to_initial()
         if self.wait_for_start and not self.dry_run:
-            logger.info("waiting for START (press SPACE)...")
+            print("\n>>> press SPACE for next episode   (UP=success  DOWN=fail  ESC=stop) <<<", flush=True)
             self.controller.start_event.clear()
             while not self.controller.start_event.is_set():
                 if self.controller.stop_event.is_set():
