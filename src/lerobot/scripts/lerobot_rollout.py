@@ -245,10 +245,34 @@ def _space_gate(prompt: str) -> str:
         _gl.join()
     return result["key"] or "skip"
 
+# def _run_listener(shutdown_event, flags):
+#     """During the run: SPACE ends the policy (then freeze), ESC aborts. Both set
+#     shutdown_event so the strategy loop exits; ESC also flags abort so the caller
+#     skips the freeze. Returns the listener, or None if pynput is absent."""
+#     try:
+#         from pynput import keyboard as _kb
+#     except Exception:  # noqa: BLE001
+#         return None
+
+#     def _on(key):
+#         if key == _kb.Key.space:
+#             shutdown_event.set()
+#             return False
+#         if key == _kb.Key.esc:
+#             flags["abort"] = True
+#             shutdown_event.set()
+#             return False
+
+#     listener = _kb.Listener(on_press=_on)
+#     listener.start()
+#     logger.info("Running. SPACE = end & freeze | ESC = abort.")
+#     return listener
+# # <<< keyboard controls
+
 def _run_listener(shutdown_event, flags):
-    """During the run: SPACE ends the policy (then freeze), ESC aborts. Both set
-    shutdown_event so the strategy loop exits; ESC also flags abort so the caller
-    skips the freeze. Returns the listener, or None if pynput is absent."""
+    """During an episode: SPACE pauses (freeze in place), RIGHT ends this episode (return to
+    staged), ESC ends the whole session. Each sets shutdown_event so strategy.run() exits;
+    the flags tell the episode loop which happened. None if pynput is absent."""
     try:
         from pynput import keyboard as _kb
     except Exception:  # noqa: BLE001
@@ -256,6 +280,11 @@ def _run_listener(shutdown_event, flags):
 
     def _on(key):
         if key == _kb.Key.space:
+            flags["pause"] = True
+            shutdown_event.set()
+            return False
+        if key == _kb.Key.right:
+            flags["stop"] = True
             shutdown_event.set()
             return False
         if key == _kb.Key.esc:
@@ -265,9 +294,33 @@ def _run_listener(shutdown_event, flags):
 
     listener = _kb.Listener(on_press=_on)
     listener.start()
-    logger.info("Running. SPACE = end & freeze | ESC = abort.")
+    logger.info("Running. SPACE = pause (hold pose) | RIGHT = end episode (to staged) | ESC = end session.")
     return listener
-# <<< keyboard controls
+
+def _return_to_initial(ctx, duration_s: float = 3.0) -> None:
+    """Interpolate the robot back to its staged/initial pose (mirrors the DSRL env)."""
+    robot = ctx.hardware.robot_wrapper
+    initial = getattr(ctx.hardware, "initial_position", None)
+    if not initial:
+        logger.info("No staged/initial_position on ctx.hardware; skipping return-to-staged.")
+        return
+    from lerobot.utils.robot_utils import precise_sleep
+    fps = ctx.runtime.cfg.fps
+    cur = {k: v for k, v in robot.get_observation().items() if k in initial}
+    steps = max(int(duration_s * fps), 1)
+    for s in range(1, steps + 1):
+        t = s / steps
+        robot.send_action({k: cur[k] * (1 - t) + initial[k] * t for k in cur})
+        precise_sleep(1 / fps)
+
+
+def _reset_policy(ctx) -> None:
+    """Clear the policy's action queue + I/O processors so the next episode starts fresh."""
+    policy_ctx = getattr(ctx, "policy", None)
+    for attr in ("policy", "preprocessor", "postprocessor"):
+        obj = getattr(policy_ctx, attr, None)
+        if obj is not None and callable(getattr(obj, "reset", None)):
+            obj.reset()
 
 # >>> EMA action smoothing for jerky VLA policies (GR00T N1.7). Wraps the robot's
 # send_action so each commanded action is low-pass filtered:
@@ -427,6 +480,97 @@ def _install_inference_probe(ctx):
         return result    
     pol.predict_action_chunk = _w
 
+# >>> hand-observation-per-chunk (pi0.5): the Surge hand read (~100 ms, per_joint AT+GJA?)
+# is the loop bottleneck, yet pi0.5's select_action IGNORES the observation on every tick
+# except when its action queue is empty (the re-plan tick). So read the hand only then; on
+# the other n_action_steps-1 ticks serve the hand keys from the robot's own last-good values
+# (self._last_hand_deg), which get_observation already uses to build the dict. Arm + cameras
+# still read fresh every tick. Opt-in via ROLLOUT_HAND_PER_CHUNK=1 so record/teleop (which
+# need every hand read) are untouched. -anr
+def _install_hand_per_chunk(ctx):
+    import os
+    from collections import deque
+    if os.environ.get("ROLLOUT_HAND_PER_CHUNK", "0") not in ("1", "true", "True"):
+        logger.info("Hand-per-chunk OFF (set ROLLOUT_HAND_PER_CHUNK=1 to enable).")
+        return
+
+    def _find(pred):
+        seen, q = set(), deque((getattr(ctx, n, None), 0) for n in ("hardware", "policy", "runtime", "data"))
+        while q:
+            o, d = q.popleft()
+            if o is None or id(o) in seen:
+                continue
+            seen.add(id(o))
+            if pred(o):
+                return o
+            if d < 6 and isinstance(getattr(o, "__dict__", None), dict):
+                for nm, ch in vars(o).items():
+                    if nm.startswith("_") or ch is None or isinstance(ch, (str, int, float, bool, bytes)):
+                        continue
+                    if isinstance(ch, dict):
+                        q.extend((v, d + 1) for v in ch.values())
+                    elif isinstance(ch, (list, tuple)):
+                        q.extend((v, d + 1) for v in ch)
+                    else:
+                        q.append((ch, d + 1))
+        return None
+
+    # The Surge robot (with _hand/_last_hand_deg) sits behind robot_wrapper.inner, and
+    # `inner` is a property (not in __dict__), so the generic _find BFS can't reach it.
+    # Chase the wrapper chain explicitly — getattr follows properties.
+    robot = None
+    _node = getattr(getattr(ctx, "hardware", None), "robot_wrapper", None)
+    _seen = set()
+    for _ in range(8):
+        if _node is None or id(_node) in _seen:
+            break
+        _seen.add(id(_node))
+        if hasattr(_node, "_hand") and hasattr(_node, "_last_hand_deg"):
+            robot = _node
+            break
+        _node = getattr(_node, "inner", None)    
+    policy = _find(lambda o: isinstance(getattr(o, "_action_queue", None), deque))
+    if robot is None or policy is None:
+        logger.warning("Hand-per-chunk NOT installed (robot=%s policy=%s).",
+                       robot is not None, policy is not None)
+        return
+
+    hand = robot._hand
+    orig_fast = hand.get_angle_fast
+    orig_burst = getattr(hand, "get_angles_burst", None)
+    st = {"reads": 0, "skips": 0}
+
+    def _replan_now():
+        # queue empty at obs time -> this tick's select_action re-plans and consumes the
+        # hand; non-empty -> it pops a cached action and ignores the observation.
+        return len(policy._action_queue) == 0
+
+    def _log():
+        if st["reads"] and st["reads"] % 60 == 0:
+            logger.info("Hand-per-chunk: %d real reads / %d skipped (~1:%.0f).",
+                        st["reads"], st["skips"], st["skips"] / max(st["reads"], 1))
+
+    def _fast(code, *a, **k):
+        if _replan_now():
+            st["reads"] += 1; _log()
+            return orig_fast(code, *a, **k)
+        st["skips"] += 1
+        return robot._last_hand_deg[code]          # cached deg, in-range -> robot holds it
+
+    hand.get_angle_fast = _fast
+
+    if callable(orig_burst):
+        def _burst(codes, *a, **k):
+            if _replan_now():
+                st["reads"] += 1; _log()
+                return orig_burst(codes, *a, **k)
+            st["skips"] += 1
+            return {c: robot._last_hand_deg[c] for c in codes}
+        hand.get_angles_burst = _burst
+
+    logger.info("Hand-per-chunk ON — hand read only when pi0.5 re-plans (action queue empty).")
+# <<< hand-observation-per-chunk
+
 @parser.wrap()
 def rollout(cfg: RolloutConfig):
     """Main entry point for policy deployment."""
@@ -465,6 +609,7 @@ def rollout(cfg: RolloutConfig):
     _install_ema_smoothing(ctx)  # EMA low-pass on commanded actions; env ROLLOUT_EMA_ALPHA
     _probe_policy(ctx)         # <-- add this diagnostics only: temp
     _install_inference_probe(ctx) #diagnostics
+    _install_hand_per_chunk(ctx)  # hand read only on pi0.5 re-plan; env ROLLOUT_HAND_PER_CHUNK=1
 
     strategy = create_strategy(cfg.strategy)
     logger.info("Rollout strategy: %s", cfg.strategy.type)
@@ -481,28 +626,75 @@ def rollout(cfg: RolloutConfig):
             logger.info("Rollout setup complete — starting interactive session (robot idle until /start)")
             InteractiveSession(strategy, ctx).run()
         else:
-            #logger.info("Rollout setup complete, starting rollout...")
-            #strategy.run(ctx)
-            # >>> SPACE-driven controls: start / end+freeze / park; ESC aborts. -anr
-            _k = _space_gate("Ready. Press SPACE to start the rollout (ESC to cancel).")
-            if _k == "esc":
-                logger.info("Rollout cancelled before start.")
-                return  # outer finally still runs teardown
-            _flags = {"abort": False}
-            _listener = _run_listener(shutdown_event, _flags) if _k == "space" else None
-            try:
-                logger.info("Rollout setup complete, starting rollout...")
-                strategy.run(ctx)
-            finally:
-                if _listener is not None:
-                    _listener.stop()
-            if _k == "space" and not _flags["abort"]:
+            # #logger.info("Rollout setup complete, starting rollout...")
+            # #strategy.run(ctx)
+            # # >>> SPACE-driven controls: start / end+freeze / park; ESC aborts. -anr
+            # _k = _space_gate("Ready. Press SPACE to start the rollout (ESC to cancel).")
+            # if _k == "esc":
+            #     logger.info("Rollout cancelled before start.")
+            #     return  # outer finally still runs teardown
+            # _flags = {"abort": False}
+            # _listener = _run_listener(shutdown_event, _flags) if _k == "space" else None
+            # try:
+            #     logger.info("Rollout setup complete, starting rollout...")
+            #     strategy.run(ctx)
+            # finally:
+            #     if _listener is not None:
+            #         _listener.stop()
+            # if _k == "space" and not _flags["abort"]:
+            #     try:
+            #         ctx.policy.inference.pause()
+            #     except Exception:  # noqa: BLE001
+            #         pass
+            #     _space_gate("Run finished — holding final pose. SPACE to return to staged (ESC to quit).")
+            # # <<< SPACE-driven controls
+            # >>> episode loop: SPACE starts each episode, RIGHT ends it and continues to the
+            # next, ESC stops the session. Mirrors train_rlt's reset cadence. -anr
+            # >>> episode loop. Idle: SPACE starts a new episode, ESC ends the session.
+            # Running: SPACE pauses (freeze in place), RIGHT ends the episode (return to
+            # staged, session continues), ESC ends the session wherever the robot is. -anr
+            logger.info("Rollout setup complete.")
+            at_staged = True          # strategy.setup leaves the robot at the staged pose
+            episode = 0
+            while True:
+                _k = _space_gate(f"Idle. SPACE to start episode {episode}  (ESC = end session).")
+                if _k == "esc":
+                    logger.info("ESC: ending session.")
+                    break
+                if not at_staged:
+                    _return_to_initial(ctx)        # came from a pause: re-stage before running
+                _reset_policy(ctx)                 # fresh policy queue for the new episode
+                at_staged = False
+                shutdown_event.clear()
+                _flags = {"abort": False, "pause": False, "stop": False}
+                _listener = _run_listener(shutdown_event, _flags)
                 try:
-                    ctx.policy.inference.pause()
-                except Exception:  # noqa: BLE001
-                    pass
-                _space_gate("Run finished — holding final pose. SPACE to return to staged (ESC to quit).")
-            # <<< SPACE-driven controls
+                    logger.info("Episode %d running...", episode)
+                    strategy.run(ctx)
+                finally:
+                    if _listener is not None:
+                        _listener.stop()
+                if _flags["abort"]:
+                    logger.info("ESC: ending session (robot holds current pose).")
+                    break
+                if _flags["pause"]:
+                    logger.info("SPACE: paused, holding pose. SPACE to start the next episode.")
+                    continue                       # at_staged stays False: next start re-stages
+                if _flags["stop"]:
+                    logger.info("RIGHT: episode %d ended, returning to staged.", episode)
+                    _return_to_initial(ctx); at_staged = True
+                    episode += 1
+                    continue
+                if shutdown_event.is_set():
+                    logger.info("Shutdown signal: ending session.")
+                    break
+                if _k == "skip":
+                    logger.warning("No keyboard (pynput) — ran one episode; stopping.")
+                    break
+                logger.info("Episode %d finished (duration), returning to staged.", episode)
+                _return_to_initial(ctx); at_staged = True
+                episode += 1
+            # <<< episode loop           
     except KeyboardInterrupt:
         logger.info("Interrupted by user")
     finally:
@@ -532,6 +724,14 @@ def main():
             os.environ["ROLLOUT_EMA_ALPHA"] = a.split("=", 1)[1]
             i += 1
             continue
+        if a in ("--hand_per_chunk", "--hand-per-chunk") and i + 1 < len(sys.argv):
+            os.environ["ROLLOUT_HAND_PER_CHUNK"] = sys.argv[i + 1]
+            i += 2
+            continue
+        if a.startswith("--hand_per_chunk=") or a.startswith("--hand-per-chunk="):
+            os.environ["ROLLOUT_HAND_PER_CHUNK"] = a.split("=", 1)[1]
+            i += 1
+            continue        
         _argv.append(a)
         i += 1
     sys.argv = _argv
